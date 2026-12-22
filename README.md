@@ -20,9 +20,21 @@ Synedara · Built on [Hindsight](https://github.com/vectorize-io/hindsight) (MIT
 |---|---|
 | [docs/guide.md](docs/guide.md) | **start here:** quick guide to install, configure, connect and maintain |
 | [docs/settings.md](docs/settings.md) | every setting |
-| [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md) | licences |
+| [LICENSE.md](LICENSE.md) | Synedara's license |
+| [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md) | licenses of the third-party components |
 
 ```bash
 git submodule update --init
 ops/synedara install
 ```
+
+## License
+
+Synedara is free to use under the [Sustainable Use License](LICENSE.md). In short:
+
+- **You may** use and change it for free, for yourself or inside your own company.
+- **You may** pass it on free of charge for non-commercial purposes, with the license included.
+- **You may not** sell it, on its own or as part of a paid product or service.
+
+This summary only explains; the license text is what counts. For any other use, ask first by opening an issue. Hindsight
+and the other third-party components keep [their own licenses](docs/THIRD_PARTY_NOTICES.md).
