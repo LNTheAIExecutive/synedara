@@ -1,0 +1,8 @@
+# Gateway, access=local: the LAN listener only (guide §3.4).
+# Values come from the container environment as {$VAR} placeholders; nothing is rendered.
+{
+	admin off
+	auto_https off
+}
+
+import lan.caddy

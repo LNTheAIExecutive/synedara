@@ -1,0 +1,14 @@
+# Gateway, access=online: the LAN listener, the public listener and the LAN-only
+# Keycloak admin console listener (guide §3.4; owner decision, Phase 2.9).
+{
+	admin off
+	auto_https off
+	servers :8081 {
+		# The customer's proxy or tunnel terminates TLS in front of this listener.
+		trusted_proxies static {$SYNEDARA_PUBLIC_TRUSTED_PROXIES}
+	}
+}
+
+import lan.caddy
+import public.caddy
+import auth-admin.caddy

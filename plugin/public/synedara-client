@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""Synedara client: connect a machine's coding agents to a Synedara server.
+
+Served by the server's gateway at /synedara/synedara-client. Python 3.10+, standard library only.
+It wraps the official, unmodified Hindsight coding-agents plugin installer at the version the
+server requires (guide §3.5):
+
+  connect  --server URL --code CODE --enroll-port PORT --agents a[,b] [--bank ID] [routing]
+           get this server's credentials with the one-time code from `synedara client enroll`,
+           write the plugin config (0600), run the official installer for the selected agents
+  set      [routing]   change bank, path map, tags or opt-in on a connected machine
+  update   [--agents a[,b]|all]   bring the plugin to the version the server now requires (after an engine
+           upgrade); a machine connected with `all` is installed again, so an agent added since is connected too
+  repoint  --server URL   move to a new server address, keeping everything else
+  status   show what this machine is connected to
+
+Routing (the plugin's own settings, hindsight-integrations/coding-agents/src/core/config.ts):
+  --map-path PATH=BANK    mapPathToBank: work under PATH goes to BANK (longest prefix wins, ~ expanded)
+  --tag TAG               retainTags; the value {hostname} becomes this machine's short host name
+  --opt-in-path PATH      optInPaths, and optInOnly: memory only under the listed paths
+  --client-settings FILE  the same as JSON: {"bank", "mapPathToBank", "retainTags", "optInOnly", "optInPaths"}
+  --opt-in-only / --no-opt-in-only   optInOnly explicitly (it stays on until turned off)
+Every bank named must exist on the server. Existing settings are merged, never wiped; `set` also takes
+--remove-map-path, --remove-tag and --remove-opt-in-path.
+
+After connect, set and update the client verifies the result: the plugin config holds what was written,
+each agent's registration is in the files the installer writes for it, and one authenticated call succeeds.
+Any mismatch fails.
+
+All commands take --home DIR (default: the current user's home) and --npx PATH (default: npx on PATH,
+else the newest under nvm).
+Synedara · Built on Hindsight.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+PACKAGE = "@vectorize-io/hindsight-coding-agents"
+TIMEOUT = 30
+# npx fetches the plugin from the npm registry, then the installer writes each agent's files.
+INSTALLER_TIMEOUT = 900
+BACKUP_INDEX = "files.json"  # in each backup: every file a change may touch, and where its copy is
+# What the official installer registers for each agent, in the files it writes (plugin 0.8.8: installer.ts and
+# harness/hook-lifecycle.ts HOOK_HARNESSES; docs/plans/SYN-15.md has the table with line numbers). A check is
+# ("hooks", candidates, keys to the event map, {event: entry script}) or ("text", candidates, [needles]); the
+# first existing candidate is read. $KIMI_CODE_HOME and $DSH_HOME change those bases, as in the installer.
+def _nested(prefix):
+    return {"SessionStart": f"{prefix}-sessionstart-hook.js", "UserPromptSubmit": f"{prefix}-hook.js",
+            "Stop": f"{prefix}-stop-hook.js"}
+
+
+MCP = "mcp-server.js"
+HARNESSES = {
+    "claude-code": {"checks": [("hooks", [".claude/settings.json"], ["hooks"], _nested("claude"))],
+                    "backup": [".claude/settings.json", ".claude.json"],
+                    "external": "its MCP server is added with `claude mcp add`"},
+    "codex": {"checks": [("hooks", [".codex/hooks.json"], ["hooks"], _nested("codex")),
+                         ("text", [".codex/config.toml"], ["[mcp_servers.hindsight]"])]},
+    "antigravity-cli": {"checks": [("hooks", [".gemini/config/hooks.json"], ["coding-agents"],
+                                    {"PreInvocation": "antigravity-hook.js", "Stop": "antigravity-stop-hook.js"}),
+                                   ("text", [".gemini/config/mcp_config.json"], [MCP])],
+                        "backup": [".gemini/antigravity-cli/settings.json"]},
+    "devin-cli": {"checks": [("hooks", [".config/devin/config.json"], ["hooks"], _nested("devin")),
+                             ("text", [".config/devin/mcp_config.json"], [MCP])]},
+    "cursor-cli": {"checks": [("hooks", [".cursor/hooks.json"], ["hooks"],
+                               {"sessionStart": "cursor-sessionstart-hook.js", "beforeSubmitPrompt": "cursor-hook.js",
+                                "stop": "cursor-stop-hook.js"}),
+                              ("text", [".cursor/mcp.json"], [MCP])]},
+    "copilot-cli": {"checks": [("hooks", [".copilot/hooks/hindsight-coding-agents.json"], ["hooks"],
+                                {"sessionStart": "copilot-sessionstart-hook.js", "userPromptTransformed": "copilot-hook.js",
+                                 "agentStop": "copilot-stop-hook.js"}),
+                               ("text", [".copilot/mcp-config.json"], [MCP])]},
+    "grok-build": {"checks": [("hooks", [".grok/hooks/hindsight.json"], ["hooks"], _nested("grok")),
+                              ("text", [".grok/config.toml"], ["[mcp_servers.hindsight]"])]},
+    "qwen-code": {"checks": [("hooks", [".qwen/settings.json"], ["hooks"], _nested("qwen"))],
+                  "external": "its MCP server is added with `qwen mcp add`"},
+    "kimi-code": {"checks": [("text", ["$KIMI_CODE_HOME/config.toml"],
+                              ["HINDSIGHT_CODING_AGENTS_KIMI_START", *_nested("kimi").values()]),
+                             ("text", ["$KIMI_CODE_HOME/mcp.json"], [MCP])]},
+    "factory-droid": {"checks": [("hooks", [".factory/hooks.json"], [], _nested("droid")),
+                                 ("text", [".factory/mcp.json"], [MCP])],
+                      "backup": [".factory/settings.json"]},
+    "zcode": {"checks": [("hooks", [".zcode/cli/config.json"], ["hooks", "events"], _nested("zcode")),
+                         ("text", [".zcode/cli/config.json"], [MCP])]},
+    "traecode": {"checks": [("hooks", [".trae-cn/hooks.json", ".trae/hooks.json"], ["hooks"], _nested("traecode"))],
+                 "backup": [".trae-cn/sandbox.json", ".trae/sandbox.json"]},
+    "workbuddy": {"checks": [("hooks", [".workbuddy/settings.json"], ["hooks"], _nested("workbuddy")),
+                             ("text", [".workbuddy/mcp.json"], [MCP])]},
+    "codebuddy": {"checks": [("hooks", [".codebuddy/settings.json"], ["hooks"], _nested("codebuddy")),
+                             ("text", [".codebuddy/.mcp.json", ".codebuddy/mcp.json", ".codebuddy.json"], [MCP])]},
+    "opencode": {"checks": [("text", [".config/opencode/opencode.jsonc", ".config/opencode/opencode.json"],
+                             ["coding-agents"])]},
+    "opencode2": {"checks": [("text", [".config/opencode/opencode.jsonc", ".config/opencode/opencode.json"],
+                              ["coding-agents"])]},
+    "kilo": {"checks": [("text", [".config/kilo/kilo.jsonc", ".config/kilo/kilo.json", ".config/kilo/opencode.json"],
+                         ["dist/kilo.js"])]},
+    "pi": {"checks": [("text", [".pi/agent/settings.json"], ["dist/pi.js"])]},
+    "prime-agent": {"checks": [("text", [".prime/agent/settings.json"], ["dist/prime-agent.js"])]},
+    "dsh": {"checks": [("text", ["$DSH_HOME/cordis.patch.yml"], ["HINDSIGHT_CODING_AGENTS_DSH_START", "dist/dsh.js"])]},
+    "cline-cli": {"checks": [("text", [".cline/data/settings/cline_mcp_settings.json"], [MCP])],
+                  "external": "its plugin is added with `cline plugin install`"},
+    "dcode": {"checks": [("text", [".hindsight/.agents/plugins/marketplace.json",
+                                   ".hindsight/hindsight-coding-agents-marketplace.json"], ["hindsight-coding-agents"])],
+              "external": "its plugin is added with `dcode plugin install`"},
+}
+ALIASES = {"agy": "antigravity-cli"}
+ENV_BASES = {"$KIMI_CODE_HOME": ("KIMI_CODE_HOME", ".kimi-code"), "$DSH_HOME": ("DSH_HOME", ".dsh")}
+
+
+def harness_path(home, rel):
+    for token, (var, default) in ENV_BASES.items():
+        if rel.startswith(token):
+            base = Path(os.environ[var]) if os.environ.get(var) else home.path / default
+            return base / rel[len(token) + 1:]
+    return home.path / rel
+
+
+def harness_files(home, agent):
+    """Every file the installer may rewrite for this agent (backed up before each run, docs/bugs.md B5, B7)."""
+    spec = HARNESSES.get(ALIASES.get(agent, agent), {})
+    rels = [c for check in spec.get("checks", []) for c in check[1]] + spec.get("backup", [])
+    return list(dict.fromkeys(harness_path(home, rel) for rel in rels))
+
+
+# The server's agent instructions go into the plugin's own toolGuideExtra (config.ts:150-154), between these
+# markers, so a user's own text there is kept (guide 6.7).
+GUIDE_BEGIN = "<!-- synedara:instructions:begin -->"
+GUIDE_END = "<!-- synedara:instructions:end -->"
+
+CLIENT_SETTINGS = ("bank", "mapPathToBank", "retainTags", "optInOnly", "optInPaths")
+ROUTING_KEYS = ("bankId", "mapPathToBank", "retainTags", "optInOnly", "optInPaths")
+
+
+class ClientError(Exception):
+    pass
+
+
+def opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_get(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with opener().open(req, timeout=TIMEOUT) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        raise ClientError(f"cannot reach {url}: {getattr(e, 'reason', e)}")
+
+
+def check_server(server, token=None, agents=None):
+    """Reachable (/health), and — with a token — credentials valid on an authenticated route. `agents`: the
+    agents now connected, sent with that call; the server reads them from its access log (machine registry)."""
+    status, _ = http_get(f"{server}/health")
+    if status != 200:
+        raise ClientError(f"{server}/health answered HTTP {status}")
+    if token is not None:
+        headers = {"Authorization": f"Bearer {token}"}
+        if agents:
+            headers.update({"X-Synedara-Host": short_hostname(), "X-Synedara-Agents": ",".join(agents)})
+        status, _ = http_get(f"{server}/v1/default/banks?limit=1", headers)
+        if status != 200:
+            raise ClientError(f"{server}: the credentials were refused (HTTP {status})")
+
+
+def server_banks(server, token):
+    """The server's bank ids, through an authenticated GET /v1/default/banks."""
+    banks, offset = set(), 0
+    while True:
+        status, body = http_get(f"{server}/v1/default/banks?limit=100&offset={offset}",
+                                {"Authorization": f"Bearer {token}"})
+        if status != 200:
+            raise ClientError(f"{server}: cannot list the banks (HTTP {status})")
+        try:
+            page = json.loads(body)
+        except json.JSONDecodeError:
+            raise ClientError(f"{server}: the bank list is not JSON (is the address a Synedara server?)")
+        batch = [b["bank_id"] for b in page.get("banks", [])]
+        banks.update(batch)
+        if not batch or len(banks) >= page.get("total", 0):
+            return banks
+        offset += len(batch)
+
+
+def check_banks(server, token, config):
+    named = {config.get("bankId")} | set((config.get("mapPathToBank") or {}).values())
+    missing = sorted(b for b in named - server_banks(server, token) if b)
+    if missing:
+        raise ClientError(f"not banks of {server}: {', '.join(missing)} (the server's operator adds banks with "
+                          "`synedara configure --bank`)")
+
+
+def instructions_key(token):
+    """Where the server renders the instructions (ops/synedara_cli/instructions.py path_key)."""
+    return hashlib.sha256(f"synedara-instructions:{token}".encode()).hexdigest()[:40]
+
+
+def with_instructions(config, server, token):
+    """The config with the server's current instructions in toolGuideExtra; the user's own text kept."""
+    status, body = http_get(f"{server}/synedara/i/{instructions_key(token)}.md")
+    if status == 404:  # the server has none (guide 6.7)
+        print(f"NOTE: no agent instructions from the server (HTTP {status})")
+        return config
+    if status != 200:
+        raise ClientError(f"cannot fetch the agent instructions from {server} (HTTP {status})")
+    own = config.get("toolGuideExtra") or ""
+    if GUIDE_BEGIN in own and GUIDE_END in own:
+        own = own[:own.index(GUIDE_BEGIN)] + own[own.index(GUIDE_END) + len(GUIDE_END):]
+    own = own.strip()
+    block = f"{GUIDE_BEGIN}\n{body.strip()}\n{GUIDE_END}"
+    return {**config, "toolGuideExtra": f"{own}\n\n{block}" if own else block}
+
+
+def short_hostname():
+    return socket.gethostname().split(".")[0]
+
+
+def read_client_settings(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise ClientError(f"cannot read --client-settings {path}: {e}")
+    if not isinstance(data, dict):
+        raise ClientError(f"--client-settings {path}: expected a JSON object")
+    unknown = sorted(set(data) - set(CLIENT_SETTINGS))
+    if unknown:
+        raise ClientError(f"--client-settings {path}: unknown keys {', '.join(unknown)} "
+                          f"(allowed: {', '.join(CLIENT_SETTINGS)})")
+    checks = {"bank": str, "mapPathToBank": dict, "retainTags": list, "optInOnly": bool, "optInPaths": list}
+    for key, kind in checks.items():
+        if key in data and not isinstance(data[key], kind):
+            raise ClientError(f"--client-settings {path}: {key} must be a {kind.__name__}")
+    for value in list((data.get("mapPathToBank") or {}).items()) + [(t, t) for t in data.get("retainTags", [])] \
+            + [(p, p) for p in data.get("optInPaths", [])]:
+        if not all(isinstance(v, str) and v for v in value):
+            raise ClientError(f"--client-settings {path}: entries must be non-empty text")
+    return data
+
+
+def requested_routing(args):
+    """The routing settings asked for by --client-settings and the flags (flags add to the file)."""
+    file = read_client_settings(args.client_settings) if getattr(args, "client_settings", None) else {}
+    mapping = dict(file.get("mapPathToBank", {}))
+    for item in getattr(args, "map_path", None) or []:
+        path, sep, bank = item.rpartition("=")
+        if not sep or not path or not bank:
+            raise ClientError(f"--map-path expects PATH=BANK, got {item!r}")
+        mapping[path] = bank
+    tags = []
+    for tag in file.get("retainTags", []) + (getattr(args, "tag", None) or []):
+        tag = tag.replace("{hostname}", short_hostname())
+        if tag not in tags:
+            tags.append(tag)
+    paths = list(dict.fromkeys(file.get("optInPaths", []) + (getattr(args, "opt_in_path", None) or [])))
+    opt_in_only = getattr(args, "opt_in_only", None)
+    if opt_in_only is None:
+        opt_in_only = file.get("optInOnly", True if paths else None)
+    return {"bankId": getattr(args, "bank", None) or file.get("bank"), "mapPathToBank": mapping,
+            "retainTags": tags, "optInPaths": paths, "optInOnly": opt_in_only}
+
+
+def with_enrolled_routing(wanted, routing):
+    """The routing the server sent with the credentials (chosen in its Console) as the base; options typed here
+    add to it, as they add to --client-settings."""
+    if not routing:
+        return wanted
+    if not isinstance(routing, dict) or not isinstance(routing.get("mapPathToBank", {}), dict) \
+            or not all(isinstance(routing.get(k, []), list) for k in ("retainTags", "optInPaths")):
+        raise ClientError("the server sent routing this client cannot read; update synedara-client from the server")
+    tags = [t.replace("{hostname}", short_hostname()) for t in routing.get("retainTags", [])]
+    paths = list(dict.fromkeys(routing.get("optInPaths", []) + wanted["optInPaths"]))
+    opt_in_only = wanted["optInOnly"]
+    if opt_in_only is None:
+        opt_in_only = routing.get("optInOnly", True if paths else None)
+    return {"bankId": wanted["bankId"], "mapPathToBank": {**routing.get("mapPathToBank", {}), **wanted["mapPathToBank"]},
+            "retainTags": list(dict.fromkeys(tags + wanted["retainTags"])), "optInPaths": paths,
+            "optInOnly": opt_in_only}
+
+
+def merge_routing(config, wanted, args=None):
+    """The plugin config with the routing merged in: given values added or replaced, nothing else wiped."""
+    for key, kind in (("mapPathToBank", dict), ("retainTags", list), ("optInPaths", list)):
+        if key in config and not isinstance(config[key], kind):
+            raise ClientError(f"the plugin config's {key} is not a {kind.__name__}; fix ~/.hindsight/coding-agent.json")
+    merged = dict(config)
+    if wanted["bankId"]:
+        merged["bankId"] = wanted["bankId"]
+    mapping = {**(config.get("mapPathToBank") or {}), **wanted["mapPathToBank"]}
+    tags = list(dict.fromkeys((config.get("retainTags") or []) + wanted["retainTags"]))
+    paths = list(dict.fromkeys((config.get("optInPaths") or []) + wanted["optInPaths"]))
+    for path in getattr(args, "remove_map_path", None) or []:
+        mapping.pop(path, None)
+    tags = [t for t in tags if t not in (getattr(args, "remove_tag", None) or [])]
+    paths = [p for p in paths if p not in (getattr(args, "remove_opt_in_path", None) or [])]
+    for key, value in (("mapPathToBank", mapping), ("retainTags", tags), ("optInPaths", paths)):
+        if value:
+            merged[key] = value
+        else:
+            merged.pop(key, None)
+    if wanted["optInOnly"] is not None:
+        merged["optInOnly"] = wanted["optInOnly"]
+    return merged
+
+
+def normalise_server(url):
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ClientError(f"--server must be http(s)://host[:port], got {url!r}")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+class Home:
+    def __init__(self, path):
+        self.path = Path(path or Path.home()).resolve()
+        self.plugin_config = self.path / ".hindsight" / "coding-agent.json"
+        self.state_file = self.path / ".synedara" / "client.json"
+
+    def read_json(self, path):
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as e:
+            raise ClientError(f"{path} cannot be read as JSON ({e}); fix or move it, then run this again")
+        if not isinstance(data, dict):
+            raise ClientError(f"{path} does not hold a JSON object; fix or move it, then run this again")
+        return data
+
+    def write_private(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+
+    def state(self):
+        return self.read_json(self.state_file)
+
+    def backup(self, agents):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = self.path / ".synedara" / "backups" / stamp
+        n = 1
+        while target.exists():  # two runs in one second never share a backup
+            n += 1
+            target = self.path / ".synedara" / "backups" / f"{stamp}-{n}"
+        names = list(HARNESSES) if "all" in agents else agents
+        files = [self.plugin_config] + [f for a in names for f in harness_files(self, a)]
+        saved = []  # every file the change may touch, and where its copy is (None: it did not exist)
+        try:
+            target.mkdir(parents=True, mode=0o700)
+            for src in dict.fromkeys(files):
+                if not src.is_file():
+                    saved.append({"path": str(src), "copy": None})
+                    continue
+                try:
+                    rel = src.relative_to(self.path)
+                except ValueError:  # an agent home outside this home ($KIMI_CODE_HOME, $DSH_HOME)
+                    rel = Path("outside-home", *src.parts[1:])
+                dst = target / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                saved.append({"path": str(src), "copy": str(rel)})
+            (target / BACKUP_INDEX).write_text(json.dumps(saved, indent=2) + "\n")
+        except OSError as e:
+            raise ClientError(f"cannot back up {e.filename or target} ({e.strerror or e}); nothing was changed")
+        return target
+
+    def restore(self, backup):
+        """Every file of the backup back in place; a file that did not exist then is removed."""
+        failed = []
+        for entry in json.loads((backup / BACKUP_INDEX).read_text()):
+            path = Path(entry["path"])
+            try:
+                if entry["copy"]:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(backup / entry["copy"], path)
+                elif path.is_file():
+                    path.unlink()
+            except OSError as e:
+                failed.append(f"{path} ({e.strerror or e})")
+        if failed:
+            raise ClientError(f"could not restore {', '.join(failed)} from {backup}; copy them back by hand")
+
+
+class InstallerError(ClientError):
+    """The official installer failed or did not finish: the caller restores the backup."""
+
+
+INSTALLER_BIN = "hindsight-coding-agents"  # the package's installer command (package.json "bin")
+
+
+def installer_command(npx, version, agents, server, environ):
+    """(argv, PATH) that start the official installer.
+
+    The plugin writes `node` into the agents' hooks when the installer finds `node` on its PATH, else Node's
+    absolute path (plugin 0.8.8 core/util.ts hookNode). When `node` is not on the user's PATH (Node only under
+    nvm), npm's npx is started with the absolute Node beside it, the installer too, and the user's own PATH is
+    kept, so the hooks name that Node and run without the shell's PATH. Otherwise npx runs as such, with its
+    directory first on PATH (an npx under nvm needs `node` from there)."""
+    args = ["install", *agents, "--server", "self-hosted", "--api-url", server]
+    path = environ.get("PATH", "")
+    node = Path(npx).parent / "node"
+    cli = Path(npx).resolve()
+    if shutil.which("node", path=path) is None and cli.name == "npx-cli.js" and os.access(node, os.X_OK):
+        inner = f'{shlex.quote(str(node))} "$(command -v {INSTALLER_BIN})" ' + " ".join(shlex.quote(a) for a in args)
+        return [str(node), str(cli), "--yes", f"--package={PACKAGE}@{version}", "-c", inner], path
+    return [npx, "--yes", f"{PACKAGE}@{version}", *args], os.pathsep.join([str(Path(npx).parent), path])
+
+
+def run_installer(home, npx, version, agents, server, timeout=INSTALLER_TIMEOUT):
+    """The official installer, non-interactive, never selecting Hindsight Cloud (docs/bugs.md B4).
+    The token is already in the 0600 config, so it never appears in argv (B2). Its output is shown as it
+    comes; one that runs longer than `timeout` is stopped with everything it started."""
+    env = {**os.environ, "HOME": str(home.path), "HINDSIGHT_CONFIG": str(home.plugin_config)}
+    cmd, env["PATH"] = installer_command(npx, version, agents, server, os.environ)
+    try:
+        process = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    except OSError as e:
+        raise InstallerError(f"the official installer could not start ({e.strerror or e})")
+    lines = []
+
+    def show():
+        for line in process.stdout:
+            lines.append(line)
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    reader = threading.Thread(target=show, daemon=True)
+    reader.start()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)  # npx and the node processes it started
+        process.wait()
+        reader.join(5)
+        raise InstallerError(f"the official installer did not finish within {timeout:g} s and was stopped "
+                             "(is the npm registry reachable from this machine?)")
+    reader.join(5)
+    if process.returncode != 0:
+        raise InstallerError(f"the official installer failed (exit {process.returncode})")
+    os.chmod(home.plugin_config, 0o600)  # in case the installer rewrote it with default permissions
+    return "".join(lines)
+
+
+def install_or_restore(home, args, version, agents, server, backup, then):
+    """The installer; when it fails, the backed-up configs are put back and `then` says what to do next."""
+    try:
+        return run_installer(home, args.npx, version, agents, server, args.installer_timeout)
+    except InstallerError as e:
+        home.restore(backup)
+        raise ClientError(f"{e}. The previous configs were restored from {backup}. {then}")
+
+
+def version_key(path):
+    """v20.11.1 -> (20, 11, 1), from a .../versions/node/<version>/bin/npx path."""
+    return tuple(int(n) for n in re.findall(r"\d+", Path(path).parent.parent.name)) or (0,)
+
+
+def find_npx(npx, home):
+    """npx on PATH; else, as in a non-interactive SSH session where nvm is not loaded, the newest one
+    under $NVM_DIR or ~/.nvm. Otherwise fail with the exact remedy."""
+    if os.sep in npx:
+        if os.access(npx, os.X_OK):
+            return npx
+        raise ClientError(f"--npx {npx}: not an executable file")
+    found = shutil.which(npx)
+    if found:
+        return found
+    roots = [Path(os.environ["NVM_DIR"])] if os.environ.get("NVM_DIR") else []
+    roots += [home.path / ".nvm", Path.home() / ".nvm"]
+    candidates = [p for root in roots for p in root.glob("versions/node/*/bin/npx") if os.access(p, os.X_OK)]
+    if candidates:
+        return str(max(candidates, key=version_key))
+    raise ClientError("npx not found on PATH, nor under nvm ($NVM_DIR, ~/.nvm). Install Node.js 18 or newer "
+                      "(it provides npx), or, in a shell where node works, run `command -v npx` and pass that "
+                      "path with --npx PATH")
+
+
+def preflight(args, home, before="nothing was changed"):
+    """Local checks before anything is changed or the one-time code is used."""
+    own = os.environ.get("HINDSIGHT_CONFIG")
+    if own and Path(own).expanduser().resolve() != home.plugin_config.resolve():
+        # The plugin's hooks read HINDSIGHT_CONFIG instead of ~/.hindsight/coding-agent.json (installer.ts:936-939).
+        raise ClientError(f"HINDSIGHT_CONFIG is set to {own} in this shell: the plugin's hooks would read that file, "
+                          f"not {home.plugin_config}, which synedara-client writes. Unset it (or set it to that "
+                          f"file) in your shell profile, then run the same command again; {before}")
+    args.npx = find_npx(args.npx, home)
+
+
+def enroll_url(server, port):
+    """The enrollment listener on the server's host: always plain HTTP (it is not behind the gateway)."""
+    host = urlparse(server).hostname
+    return f"http://[{host}]:{port}/enroll" if ":" in host else f"http://{host}:{port}/enroll"
+
+
+def verified_or_restored(home, backup, then, config, agents, server, token, output=None):
+    """verify_install; when it fails, the backed-up configs are put back and `then` says what to do next."""
+    try:
+        return verify_install(home, config, agents, server, token, output)
+    except ClientError as e:
+        home.restore(backup)
+        raise ClientError(f"{e}\nThe previous configs were restored from {backup}. {then}")
+
+
+def read_text(path):
+    try:
+        return path.read_text(errors="replace") if path.is_file() else None
+    except OSError as e:
+        raise ClientError(f"cannot read {path} ({e})")
+
+
+def registration_problems(home, agent):
+    """What is missing of the installer's registration for one agent, from the files it writes. A text check
+    passes when any candidate holds it (the installer can fall back to a second file, e.g. dcode)."""
+    problems = []
+    for check in HARNESSES[agent]["checks"]:
+        paths = [harness_path(home, rel) for rel in check[1]]
+        texts = [(p, read_text(p)) for p in paths]
+        existing = [(p, t) for p, t in texts if t is not None]
+        path = existing[0][0] if existing else paths[0]
+        shown = f"~/{path.relative_to(home.path)}" if path.is_relative_to(home.path) else str(path)
+        if not existing:
+            problems.append(f"{agent}: {shown} is missing")
+            continue
+        if check[0] == "text":
+            if not any(all(n in t for n in check[2]) for _, t in existing):
+                problems += [f"{agent}: {n} not in {shown}" for n in check[2] if n not in existing[0][1]] \
+                    or [f"{agent}: the registration is not in {shown}"]
+            continue
+        try:
+            events = json.loads(existing[0][1])
+            for key in check[2]:
+                events = events.get(key) or {}
+        except (json.JSONDecodeError, AttributeError):
+            problems.append(f"{agent}: {shown} is not the JSON the installer writes")
+            continue
+        for event, script in check[3].items():
+            if not isinstance(events, dict) or script not in json.dumps(events.get(event, [])):
+                problems.append(f"{agent}: no {event} hook ({script}) in {shown}")
+    return problems
+
+
+DETECTED = re.compile(r"detected: ([a-z0-9, -]+)$")
+
+
+def detected_agents(installer_output):
+    """`install all` names the agents it detected (installer.ts:2468, `detected: a, b`); each must be registered."""
+    for line in installer_output.splitlines():
+        match = DETECTED.search(re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip())
+        if match:
+            return [ALIASES.get(a.strip(), a.strip()) for a in match.group(1).split(",") if a.strip()]
+    return None
+
+
+def registered_agents(home):
+    """The agents whose files now carry the installer's entries."""
+    return [a for a in HARNESSES if not registration_problems(home, a)]
+
+
+def verify_install(home, written, agents, server, token, installer_output=None):
+    """After the installer: the config holds every key written, each agent's registration is in the files the
+    installer writes, and one authenticated call succeeds. Returns (notes, the agents connected); raises on any
+    mismatch."""
+    problems, notes = [], []
+    config = home.read_json(home.plugin_config)
+    for key, value in written.items():
+        if config.get(key) != value:
+            problems.append(f"plugin config: {key} is not what was written")
+    if os.stat(home.plugin_config).st_mode & 0o077:
+        problems.append("plugin config is readable by other users")
+    if "all" in agents:
+        detected = detected_agents(installer_output or "")
+        agents = detected if detected is not None else registered_agents(home)
+        if not agents:
+            problems.append("`--agents all`: no agent's registration was found in the files the installer writes")
+        else:
+            notes.append(f"`--agents all` {'detected' if detected is not None else 'registered'}: {', '.join(agents)}")
+    for agent in agents:
+        name = ALIASES.get(agent, agent)
+        if name not in HARNESSES:
+            problems.append(f"{agent}: not an agent the plugin installer knows ({', '.join(HARNESSES)})")
+            continue
+        problems += registration_problems(home, name)
+        if HARNESSES[name].get("external"):
+            notes.append(f"{name}: {HARNESSES[name]['external']}, which keeps its own state; not checked")
+    if problems:
+        raise ClientError("verification after install failed:\n  - " + "\n  - ".join(problems))
+    wired = [ALIASES.get(a, a) for a in agents]
+    check_server(server, token, wired)
+    return notes, wired
+
+
+def parse_agents(value):
+    agents = [a.strip() for a in (value or "").split(",") if a.strip()]
+    if not agents:
+        raise ClientError("--agents is required: name the agents to connect (or `all`, explicitly)")
+    unknown = [a for a in agents if a != "all" and ALIASES.get(a, a) not in HARNESSES]
+    if unknown:
+        raise ClientError(f"--agents: not an agent the plugin installer knows: {', '.join(unknown)} "
+                          f"(known: {', '.join(HARNESSES)}, or all)")
+    return agents
+
+
+def cmd_connect(args):
+    home = Home(args.home)
+    server = normalise_server(args.server)
+    agents = parse_agents(args.agents)
+    preflight(args, home, "the one-time code was not used")
+    # Local input first: a typo or an unreadable file must not use up the one-time code.
+    wanted = requested_routing(args)
+    state = home.state()
+    existing = home.read_json(home.plugin_config)
+    merge_routing(existing, wanted)
+    check_server(server)
+    status, body = http_get(enroll_url(server, args.enroll_port),
+                            {"X-Synedara-Code": args.code, "X-Synedara-Host": short_hostname(),
+                             "X-Synedara-Agents": ",".join(agents)})
+    if status != 200:
+        raise ClientError(f"enrollment refused (HTTP {status}): is `synedara client enroll` still waiting, "
+                          "and is the code right?")
+    creds = json.loads(body)
+    wanted = with_enrolled_routing(wanted, creds.get("routing"))
+    wanted["bankId"] = wanted["bankId"] or creds["bank"]
+    check_server(server, creds["token"])
+    # An existing config is merged into (a machine set up before Synedara keeps its settings).
+    config = merge_routing(existing, wanted)
+    config.update({
+        "serverMode": "self-hosted", "apiUrl": server, "apiToken": creds["token"],
+        # The plugin version follows the server's engine: never let it update itself.
+        "autoUpdate": False,
+        # Pages refresh nightly, as the server's guard enforces.
+        "pageTriggerType": "cron", "pageTriggerCron": creds["page_trigger_cron"],
+        # Only the server's configured banks can be written: no per-repo dynamic bank.
+        "dynamicBankId": False,
+    })
+    if "survey_refresh_commits" in creds:
+        # Server default 0: no headless re-survey every N commits, at LLM cost (guide 6.5).
+        config["surveyRefreshCommits"] = int(creds["survey_refresh_commits"])
+    # ai=off: nothing to synthesize without an LLM (autoReflect is deprecated, config.ts:133-135). The value
+    # it replaces is kept in the client state and restored when the server has an LLM again.
+    remembered = state.get("auto_inject_off")
+    auto_inject_off = None
+    if creds.get("ai") == "off":
+        auto_inject_off = remembered or {"before": config.get("autoInject")}
+        config["autoInject"] = "none"
+    elif "auto_inject" in creds:
+        # Server default (SYNEDARA_CLIENT_AUTO_INJECT); it replaces the deprecated autoReflect, which the plugin
+        # ignores once autoInject is set.
+        config["autoInject"] = creds["auto_inject"]
+    elif remembered and config.get("autoInject") == "none":  # not changed by the user since
+        if remembered.get("before") is None:
+            config.pop("autoInject", None)
+        else:
+            config["autoInject"] = remembered["before"]
+    check_banks(server, creds["token"], config)
+    try:
+        config = with_instructions(config, server, creds["token"])
+    except ClientError as e:
+        raise ClientError(f"{e}; this machine's files were not changed. The one-time code is used: run "
+                          "`synedara client enroll` on the server again for a new one")
+    bank = config["bankId"]
+    backup = home.backup(agents)
+    home.write_private(home.plugin_config, config)
+    again = ("The one-time code is used: get a new one-time code on the Synedara Console's Machines page, then run "
+             "connect again")
+    output = install_or_restore(home, args, creds["plugin_version"], agents, server, backup, again)
+    notes, wired = verified_or_restored(home, backup, again, config, agents, server, creds["token"], output)
+    home.write_private(home.state_file, {"server": server, "agents": agents, "wired": wired, "bank": bank,
+                                         "plugin_version": creds["plugin_version"],
+                                         **({"auto_inject_off": auto_inject_off} if auto_inject_off else {})})
+    for note in notes:
+        print(f"NOTE: {note}")
+    print(f"Connected {', '.join(wired)} to {server} (bank {bank}, plugin {creds['plugin_version']}); "
+          f"verified. Previous configs: {backup}")
+    if "all" in agents:
+        print("NOTE: an agent installed on this machine later is connected by `python3 synedara-client update`")
+    return 0
+
+
+def cmd_set(args):
+    """Change bank, path map, tags or opt-in on a connected machine: back up, merge, verify."""
+    home = Home(args.home)
+    state = home.state()
+    config = home.read_json(home.plugin_config)
+    if not state or not config:
+        raise ClientError("this machine is not connected; run connect first")
+    wanted = requested_routing(args)
+    removals = any(getattr(args, k, None) for k in ("remove_map_path", "remove_tag", "remove_opt_in_path"))
+    if not (removals or any(v not in (None, [], {}) for v in wanted.values())):
+        raise ClientError("nothing to change: give --bank, --map-path, --tag, --opt-in-path, --client-settings "
+                          "or a --remove-* option")
+    merged = merge_routing(config, wanted, args)
+    token = config.get("apiToken")
+    check_server(state["server"], token)
+    check_banks(state["server"], token, merged)
+    merged = with_instructions(merged, state["server"], token)
+    backup = home.backup(state.get("agents", []))
+    home.write_private(home.plugin_config, merged)
+    notes, _ = verified_or_restored(home, backup, "Nothing was changed; run the same command again",
+                                    merged, state.get("agents", []), state["server"], token)
+    home.write_private(home.state_file, {**state, "bank": merged.get("bankId", state.get("bank"))})
+    for note in notes:
+        print(f"NOTE: {note}")
+    shown = {k: merged[k] for k in ROUTING_KEYS if k in merged}
+    print(f"Changed. Routing now: {json.dumps(shown, sort_keys=True)}. Previous configs: {backup}")
+    if merged.get("optInOnly") and not merged.get("optInPaths") and not merged.get("mapPathToBank"):
+        # The plugin's opt-in fails closed (core/bank.ts:252-268): no path and no mapped path, no memory.
+        print("NOTE: opt-in is still on and no opt-in or mapped path is left, so memory is off everywhere on "
+              "this machine; give --no-opt-in-only to turn opt-in off")
+    return 0
+
+
+def cmd_update(args):
+    home = Home(args.home)
+    state = home.state()
+    if not state:
+        raise ClientError("this machine is not connected (no ~/.synedara/client.json); run connect first")
+    agents = parse_agents(args.agents) if args.agents is not None else state["agents"]
+    preflight(args, home)
+    before = home.read_json(home.plugin_config)
+    token = before.get("apiToken")
+    check_server(state["server"], token)
+    status, body = http_get(f"{state['server']}/synedara/plugin-version")
+    if status != 200:
+        raise ClientError(f"cannot read the required plugin version from the server (HTTP {status})")
+    required = body.strip()
+    refreshed = with_instructions(before, state["server"], token)
+    # Upstream wires the agents it detects at install time: with `all`, install again, so one added since is wired.
+    if required == state.get("plugin_version") and "all" not in agents and agents == state["agents"]:
+        if refreshed != before:
+            backup = home.backup(agents)
+            home.write_private(home.plugin_config, refreshed)
+            notes, _ = verified_or_restored(home, backup, "Run `python3 synedara-client update` again",
+                                            refreshed, agents, state["server"], token)
+            for note in notes:
+                print(f"NOTE: {note}")
+            print(f"Agent instructions updated; verified. Previous configs: {backup}")
+        print(f"Already on the required plugin version {required}.")
+        return 0
+    backup = home.backup(agents)
+    home.write_private(home.plugin_config, refreshed)
+    output = install_or_restore(home, args, required, agents, state["server"], backup,
+                                "Run `python3 synedara-client update` again")
+    notes, wired = verified_or_restored(home, backup, "Run `python3 synedara-client update` again",
+                                        refreshed, agents, state["server"], token, output)
+    for note in notes:
+        print(f"NOTE: {note}")
+    home.write_private(home.state_file, {**state, "agents": agents, "wired": wired, "plugin_version": required})
+    print(f"Connected {', '.join(wired)} at plugin {required}; verified. Previous configs: {backup}")
+    return 0
+
+
+def cmd_repoint(args):
+    home = Home(args.home)
+    state = home.state()
+    config = home.read_json(home.plugin_config)
+    if not state or not config:
+        raise ClientError("this machine is not connected; run connect first")
+    server = normalise_server(args.server)
+    check_server(server, config.get("apiToken"))
+    backup = home.backup(state.get("agents", []))
+    home.write_private(home.plugin_config, {**config, "apiUrl": server})
+    home.write_private(home.state_file, {**state, "server": server})
+    print(f"Repointed to {server} (everything else kept). Previous configs: {backup}")
+    return 0
+
+
+def cmd_status(args):
+    home = Home(args.home)
+    state = home.state()
+    if not state:
+        print("not connected")
+        return 1
+    print(json.dumps({k: v for k, v in state.items()}, indent=2))
+    return 0
+
+
+def add_routing_options(p):
+    p.add_argument("--bank")
+    p.add_argument("--map-path", action="append", metavar="PATH=BANK")
+    p.add_argument("--tag", action="append", metavar="TAG")
+    p.add_argument("--opt-in-path", action="append", metavar="PATH")
+    p.add_argument("--opt-in-only", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--client-settings", metavar="FILE")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="synedara-client", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--home", help="target home directory (default: yours)")
+    parser.add_argument("--npx", default="npx", help="npx to use (default: on PATH, else the newest under nvm)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("connect")
+    p.add_argument("--server", required=True)
+    p.add_argument("--code", required=True)
+    p.add_argument("--enroll-port", required=True, type=int)
+    p.add_argument("--agents", required=True)
+    p.add_argument("--installer-timeout", type=float, default=INSTALLER_TIMEOUT, metavar="SECONDS",
+                   help=f"stop the official installer after this long (default {INSTALLER_TIMEOUT})")
+    add_routing_options(p)
+    p = sub.add_parser("set")
+    add_routing_options(p)
+    p.add_argument("--remove-map-path", action="append", metavar="PATH")
+    p.add_argument("--remove-tag", action="append", metavar="TAG")
+    p.add_argument("--remove-opt-in-path", action="append", metavar="PATH")
+    p = sub.add_parser("update")
+    p.add_argument("--agents", help="the agents to connect from now on: a[,b], or all (default: as connected)")
+    p.add_argument("--installer-timeout", type=float, default=INSTALLER_TIMEOUT, metavar="SECONDS",
+                   help=f"stop the official installer after this long (default {INSTALLER_TIMEOUT})")
+    p = sub.add_parser("repoint")
+    p.add_argument("--server", required=True)
+    sub.add_parser("status")
+    args = parser.parse_args(argv)
+    if sys.version_info < (3, 10):
+        print("ERROR: Python 3.10 or newer is required", file=sys.stderr)
+        return 2
+    try:
+        return {"connect": cmd_connect, "set": cmd_set, "update": cmd_update, "repoint": cmd_repoint,
+                "status": cmd_status}[args.command](args)
+    except ClientError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,33 @@
+# Public listener (container port 8081, access=online): exactly two hostnames; every
+# other host and path is refused. The Hindsight API, the admin UI and the Keycloak admin
+# console are never reachable here (guide §3.4).
+
+# MCP hostname -> agentgateway: the MCP endpoint and its OAuth resource metadata.
+http://{$SYNEDARA_MCP_HOSTNAME}:8081 {
+	@mcp path /mcp /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp
+	handle @mcp {
+		reverse_proxy mcp:3000
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Auth hostname -> Keycloak: the configured realm's endpoints, its metadata at the
+# RFC 8414 / OIDC root-relative discovery paths that MCP clients try first, and the
+# login theme's static resources. The master realm and /admin/ are never served (the
+# installer refuses `master` as the realm name).
+http://{$SYNEDARA_AUTH_HOSTNAME}:8081 {
+	@realm path /realms/{$SYNEDARA_REALM}/* /resources/* /.well-known/oauth-authorization-server/realms/{$SYNEDARA_REALM} /.well-known/openid-configuration/realms/{$SYNEDARA_REALM}
+	handle @realm {
+		reverse_proxy auth:8080
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Any other host.
+http://:8081 {
+	respond 404
+}

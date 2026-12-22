@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Commit gate: whitespace errors, forbidden names (rule 9), Python syntax of staged files.
+# Forbidden names live outside the repo in .git/info/forbidden-names (one regex per line).
+set -euo pipefail
+
+fail=0
+root=$(git rev-parse --show-toplevel)
+
+if ! git diff --cached --check; then
+  echo "pre-commit: whitespace errors in staged changes" >&2
+  fail=1
+fi
+
+names_file="$root/.git/info/forbidden-names"
+if [ -f "$names_file" ]; then
+  pattern=$(grep -v '^[[:space:]]*\(#\|$\)' "$names_file" | paste -sd '|' -)
+  if [ -n "$pattern" ]; then
+    hits=$(git diff --cached --name-only --diff-filter=ACMR -z \
+      | xargs -0 -r git grep --cached -n -I -i -E "$pattern" -- 2>/dev/null || true)
+    if [ -n "$hits" ]; then
+      echo "pre-commit: forbidden names in staged files (rule 9):" >&2
+      echo "$hits" >&2
+      fail=1
+    fi
+  fi
+else
+  echo "pre-commit: $names_file missing — forbidden-name check cannot run" >&2
+  fail=1
+fi
+
+while IFS= read -r -d '' py; do
+  if ! git show ":$py" | python3 -c 'import ast, sys; ast.parse(sys.stdin.read(), sys.argv[1])' "$py"; then
+    echo "pre-commit: Python syntax error in staged $py" >&2
+    fail=1
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.py')
+
+exit "$fail"

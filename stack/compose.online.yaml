@@ -1,0 +1,87 @@
+# access=online (guide §3.4): publishes the public listener (what the customer's proxy
+# or tunnel forwards to) and the LAN-only Keycloak admin console listener, and switches
+# the gateway to the Caddyfile that serves them. It also defines auth and mcp in the
+# `online` profile; run with --profile online.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  gateway:
+    ports:
+      - "${SYNEDARA_PUBLIC_BIND:?}:${SYNEDARA_PUBLIC_PORT:?}:8081"
+      - "${SYNEDARA_AUTH_ADMIN_BIND:?}:${SYNEDARA_AUTH_ADMIN_PORT:?}:8082"
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.online", "--adapter", "caddyfile"]
+    environment:
+      SYNEDARA_MCP_HOSTNAME: ${SYNEDARA_MCP_HOSTNAME:?online access needs SYNEDARA_MCP_HOSTNAME}
+      SYNEDARA_AUTH_HOSTNAME: ${SYNEDARA_AUTH_HOSTNAME:?online access needs SYNEDARA_AUTH_HOSTNAME}
+      SYNEDARA_REALM: ${SYNEDARA_REALM:?}
+    depends_on:
+      auth:
+        condition: service_healthy
+      mcp:
+        condition: service_started
+
+  auth:
+    profiles: [online]
+    image: ${SYNEDARA_AUTH_IMAGE:?images.env not loaded}
+    container_name: synedara-auth
+    # A Watchtower on the host never replaces a pinned image (guide 6.3).
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    restart: unless-stopped
+    # start-dev is NOT a hardening value: a known temporary exception until Q4 is decided.
+    command: ["start-dev"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${SYNEDARA_KC_ADMIN_USER:?secrets.env not loaded}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${SYNEDARA_KC_ADMIN_PASSWORD:?secrets.env not loaded}
+      # Public realm URL, and the LAN-only admin console URL (owner decision, Phase 2.9).
+      KC_HOSTNAME: ${SYNEDARA_AUTH_URL:?online access needs SYNEDARA_AUTH_URL}
+      KC_HOSTNAME_ADMIN: ${SYNEDARA_AUTH_ADMIN_URL:?online access needs SYNEDARA_AUTH_ADMIN_URL}
+      KC_HTTP_ENABLED: "true"
+      KC_PROXY_HEADERS: xforwarded
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - synedara_auth_data:/opt/keycloak/data
+    healthcheck:
+      # The image has no curl; ask the management port directly.
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"status": "UP"' <&3
+      interval: ${SYNEDARA_AUTH_HEALTH_INTERVAL:?}
+      timeout: 10s
+      retries: ${SYNEDARA_AUTH_HEALTH_RETRIES:?}
+      start_period: ${SYNEDARA_AUTH_HEALTH_START_PERIOD:?}
+    cpus: ${SYNEDARA_AUTH_CPUS:?}
+    mem_limit: ${SYNEDARA_AUTH_MEMORY:?}
+    networks: [synedara-net]
+    logging: *logging
+
+  mcp:
+    profiles: [online]
+    image: ${SYNEDARA_MCP_IMAGE:?images.env not loaded}
+    container_name: synedara-mcp
+    # A Watchtower on the host never replaces a pinned image (guide 6.3).
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    restart: unless-stopped
+    # Non-root: the operator's uid, which owns the rendered config and token file (0600).
+    user: "${SYNEDARA_UID:?SYNEDARA_UID is not set}:${SYNEDARA_GID:?SYNEDARA_GID is not set}"
+    command: ["-f", "/etc/agentgateway/config.yaml"]
+    volumes:
+      - ${SYNEDARA_RUNTIME_DIR:?}/rendered/agentgateway.yaml:/etc/agentgateway/config.yaml:ro
+      - ${SYNEDARA_RUNTIME_DIR:?}/rendered/mcp-token:/run/synedara/mcp-token:ro
+    depends_on:
+      auth:
+        condition: service_healthy
+      engine:
+        condition: service_healthy
+    cpus: ${SYNEDARA_MCP_CPUS:?}
+    mem_limit: ${SYNEDARA_MCP_MEMORY:?}
+    networks: [synedara-net]
+    logging: *logging

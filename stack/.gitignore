@@ -1,0 +1,9 @@
+# Runtime state never lives in the checkout (guide §3.3); these guard against copies.
+secrets.env
+settings.env
+engine.env
+engine-llm.env
+*.rendered.*
+rendered/
+logs/
+*.log

@@ -1,0 +1,178 @@
+# Synedara stack (guide §3.2). Base file: access=local, ai=off.
+#
+# The CLI renders and runs it as
+#   docker compose --project-directory stack \
+#     --env-file stack/images.env --env-file stack/defaults.env \
+#     --env-file $SYNEDARA_RUNTIME_DIR/settings.env --env-file $SYNEDARA_RUNTIME_DIR/secrets.env \
+#     -f stack/compose.yaml [-f stack/compose.ai-on.yaml] [-f stack/compose.online.yaml --profile online] ...
+# auth and mcp (the `online` profile) are defined in compose.online.yaml: compose
+# interpolates every service of every loaded file, so online-only required settings
+# must not be in the base file.
+# Later env files override earlier ones. Nothing deployment-specific is written here:
+# addresses, ports, paths and limits are variables (guide §3.3). Internal service names
+# and container-internal ports are part of the stack's own topology.
+
+name: synedara
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  gateway:
+    image: ${SYNEDARA_GATEWAY_IMAGE:?images.env not loaded}
+    container_name: synedara-gateway
+    restart: unless-stopped
+    # A Watchtower on the host never replaces a pinned image (guide 6.3).
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    # The only published service (guide §3.4). Container-internal ports: 8080 LAN,
+    # 8081 public, 8082 auth admin; compose.online.yaml publishes the last two.
+    ports:
+      - "${SYNEDARA_LAN_BIND:?}:${SYNEDARA_LAN_PORT:?}:8080"
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile.local", "--adapter", "caddyfile"]
+    environment:
+      # Read by the Caddyfiles as {$VAR} placeholders.
+      SYNEDARA_PUBLIC_TRUSTED_PROXIES: ${SYNEDARA_PUBLIC_TRUSTED_PROXIES:?}
+    volumes:
+      - ../gateway:/etc/caddy:ro
+      - ../plugin/public:/srv/synedara-client:ro
+      # Agent instructions, at a path only a holder of the tenant key can derive (guide 6.7).
+      - ${SYNEDARA_RUNTIME_DIR:?}/rendered/client:/srv/synedara-instructions:ro
+    depends_on:
+      engine:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: ${SYNEDARA_GATEWAY_HEALTH_INTERVAL:?}
+      timeout: 10s
+      retries: ${SYNEDARA_GATEWAY_HEALTH_RETRIES:?}
+      start_period: ${SYNEDARA_GATEWAY_HEALTH_START_PERIOD:?}
+    cpus: ${SYNEDARA_GATEWAY_CPUS:?}
+    mem_limit: ${SYNEDARA_GATEWAY_MEMORY:?}
+    networks: [synedara-net]
+    logging: *logging
+
+  engine:
+    image: ${SYNEDARA_ENGINE_IMAGE_OVERRIDE:-${SYNEDARA_ENGINE_IMAGE_PIN:?images.env not loaded}}
+    container_name: synedara-engine
+    restart: unless-stopped
+    # A Watchtower on the host never replaces a pinned image (guide 6.3).
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    # Never published: API on 8888 and admin UI on 9999 are reached through the gateway.
+    expose: ["8888", "9999"]
+    # Further engine settings passed through unchanged (guide §6.8). `environment`
+    # below wins over this file, so pass-through cannot undo a product default.
+    env_file:
+      - path: ${SYNEDARA_RUNTIME_DIR:?SYNEDARA_RUNTIME_DIR is not set}/engine.env
+        required: false
+    environment:
+      # Authentication on both API surfaces (guide §4): without the tenant extension the
+      # /v1/default/* REST paths next to /mcp/ are unauthenticated.
+      HINDSIGHT_API_TENANT_EXTENSION: hindsight_api.extensions.builtin.tenant:ApiKeyTenantExtension
+      HINDSIGHT_API_TENANT_API_KEY: ${SYNEDARA_TENANT_API_KEY:?secrets.env not loaded}
+      # MCP is on by default upstream; when this token is set MCP accepts only it.
+      HINDSIGHT_API_MCP_AUTH_TOKEN: ${SYNEDARA_MCP_TOKEN:?secrets.env not loaded}
+      # Admin UI: login key, and the tenant key for its calls to the API (else 401s).
+      HINDSIGHT_CP_ACCESS_KEY: ${SYNEDARA_ADMIN_UI_KEY:?secrets.env not loaded}
+      HINDSIGHT_CP_DATAPLANE_API_KEY: ${SYNEDARA_TENANT_API_KEY:?secrets.env not loaded}
+      # Bank allowlist (stack/extensions/bank_allowlist.py): only these banks can be
+      # created or written. The installer never starts the engine with an empty list.
+      HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION: bank_allowlist:BankAllowlistValidator
+      HINDSIGHT_API_OPERATION_VALIDATOR_ALLOWED_BANKS: ${SYNEDARA_BANKS:?banks must not be empty}
+      PYTHONPATH: /opt/hindsight-ext
+      # ai=off: Hindsight's supported no-LLM mode (chunks only, no observations or
+      # consolidation, reflect returns 400). compose.ai-on.yaml replaces it.
+      HINDSIGHT_API_LLM_PROVIDER: none
+      # Embeddings from the bundled service (guide §4): nomic-embed-text, 768 dimensions,
+      # so data restored from existing installs stays searchable without re-embedding.
+      # Ollama ignores the key, but the engine requires a non-empty one in both modes.
+      HINDSIGHT_API_EMBEDDINGS_PROVIDER: openai
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL: http://embeddings:11434/v1
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL: ${SYNEDARA_EMBEDDINGS_MODEL:?images.env not loaded}
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS: "768"
+      HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY: synedara-embeddings
+      # Reranker: local cross-encoder bundled in the full image (setting, guide §4).
+      HINDSIGHT_API_RERANKER_PROVIDER: ${SYNEDARA_RERANKER_PROVIDER:?}
+      HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW: ${SYNEDARA_RERANKER_CANDIDATES_LOW:?}
+      HINDSIGHT_API_RERANKER_LOCAL_BUCKET_BATCHING: ${SYNEDARA_RERANKER_BUCKET_BATCHING:?}
+      # Large session transcripts do not fit the 3600 s default.
+      HINDSIGHT_API_RETAIN_WALL_TIMEOUT: "10800"
+      # Claimed tasks are recovered on restart only for the same worker id; `restore`
+      # releases tasks of other ids (guide 6.3).
+      HINDSIGHT_API_WORKER_ID: ${SYNEDARA_ENGINE_WORKER_ID:?}
+      # Knowledge banks (banks of files, on by default since v1.3.0, config.py:2200) stay off:
+      # Synedara does not configure them yet, their first use loads a 1.5 GB embedding model into
+      # the engine, and they add ten MCP tools to every agent. The bank allowlist covers them too.
+      HINDSIGHT_API_ENABLE_KB: "false"
+      # Threads of the local reranker (torch/BLAS), a setting; the engine's own cap is 16. The best value
+      # depends on the host: fewer than its cores when the embedding service competes for them.
+      OMP_NUM_THREADS: ${SYNEDARA_ENGINE_THREADS:?}
+      MKL_NUM_THREADS: ${SYNEDARA_ENGINE_THREADS:?}
+    volumes:
+      # Embedded Postgres data (guide §6.2). The image creates this directory as the
+      # hindsight user so a new named volume is seeded with the right owner
+      # (docker/standalone/Dockerfile:400-404 at v1.3.0).
+      - synedara_engine_data:/home/hindsight/.pg0
+      - ./extensions:/opt/hindsight-ext:ro
+    # The bundled Postgres builds pgvector indexes in shared memory; Docker's 64 MB
+    # default made bank creation fail in operation.
+    shm_size: 2gb
+    # The engine drains its workers and stops its Postgres within 60 s (docker/standalone/
+    # start-all.sh:313-320 at v1.3.0); Docker's 10 s default would kill it before the flush.
+    stop_grace_period: 75s
+    healthcheck:
+      # The image has no curl or wget; this is upstream's own probe.
+      test: ["CMD", "python3", "-m", "hindsight_api.http_probe", "http://127.0.0.1:8888/health", "5"]
+      interval: ${SYNEDARA_ENGINE_HEALTH_INTERVAL:?}
+      timeout: 10s
+      retries: ${SYNEDARA_ENGINE_HEALTH_RETRIES:?}
+      start_period: ${SYNEDARA_ENGINE_HEALTH_START_PERIOD:?}
+    depends_on:
+      embeddings:
+        condition: service_healthy
+    cpus: ${SYNEDARA_ENGINE_CPUS:?}
+    mem_limit: ${SYNEDARA_ENGINE_MEMORY:?}
+    networks: [synedara-net]
+    logging: *logging
+
+  embeddings:
+    image: ${SYNEDARA_EMBEDDINGS_IMAGE:?images.env not loaded}
+    container_name: synedara-embeddings
+    restart: unless-stopped
+    # A Watchtower on the host never replaces a pinned image (guide 6.3).
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    environment:
+      # Keep the model loaded; one model only (guide §4).
+      OLLAMA_KEEP_ALIVE: "-1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - synedara_embeddings_data:/root/.ollama
+      # Init step (embeddings/init.sh): pull, verify weights, set num_thread.
+      - ../embeddings:/opt/synedara-embeddings:ro
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: ${SYNEDARA_EMBEDDINGS_HEALTH_INTERVAL:?}
+      timeout: 10s
+      retries: ${SYNEDARA_EMBEDDINGS_HEALTH_RETRIES:?}
+      start_period: ${SYNEDARA_EMBEDDINGS_HEALTH_START_PERIOD:?}
+    cpus: ${SYNEDARA_EMBEDDINGS_CPUS:?}
+    mem_limit: ${SYNEDARA_EMBEDDINGS_MEMORY:?}
+    networks: [synedara-net]
+    logging: *logging
+
+networks:
+  synedara-net:
+    name: synedara-net
+
+volumes:
+  synedara_engine_data:
+    name: synedara_engine_data
+  synedara_auth_data:
+    name: synedara_auth_data
+  synedara_embeddings_data:
+    name: synedara_embeddings_data

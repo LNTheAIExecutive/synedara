@@ -1,0 +1,68 @@
+# agentgateway (access=online), agentgateway v1.4.1 schema (schema/config.md).
+# Rendered by the installer (Python string.Template) into rendered/agentgateway.yaml in
+# the runtime directory, mode 0600, owned by the uid the container runs as. Every
+# placeholder is a Synedara setting; the file holds no secret (the MCP token is read
+# from a mounted file).
+#
+# Wiring: no `provider` block, so web AI clients use Keycloak directly as the
+# authorization server named in the resource metadata (Phase 2 report §6).
+binds:
+- port: 3000
+  listeners:
+  - routes:
+    - matches:
+      - path:
+          exact: /mcp
+      - path:
+          exact: /.well-known/oauth-protected-resource/mcp
+      - path:
+          exact: /.well-known/oauth-protected-resource
+      policies:
+        cors:
+          allowOrigins:
+          - '*'
+          allowHeaders:
+          - authorization
+          - content-type
+          - mcp-protocol-version
+          - mcp-session-id
+          exposeHeaders:
+          - Mcp-Session-Id
+          - WWW-Authenticate
+        mcpAuthentication:
+          mode: strict
+          issuer: ${SYNEDARA_AUTH_URL}/realms/${SYNEDARA_REALM}
+          audiences:
+          - ${SYNEDARA_MCP_URL}/mcp
+          # Fetched over the internal network, not through the customer's proxy.
+          jwks:
+            url: http://auth:8080/realms/${SYNEDARA_REALM}/protocol/openid-connect/certs
+          resourceMetadata:
+            resource: ${SYNEDARA_MCP_URL}/mcp
+            # The one scope a web assistant asks for at registration (realm.SCOPE, a realm default);
+            # without it the assistant asks for every scope Keycloak lists and registration is refused.
+            scopesSupported:
+            - synedara-mcp-audience
+            bearerMethodsSupported:
+            - header
+      backends:
+      - mcp:
+          targets:
+          - name: synedara
+            mcp:
+              host: http://engine:8888/mcp/
+            policies:
+              # The client's JWT is stripped before forwarding; the engine gets the MCP token.
+              backendAuth:
+                key:
+                  value:
+                    file: /run/synedara/mcp-token
+                  location:
+                    header:
+                      name: Authorization
+                      prefix: 'Bearer '
+              # Default bank for web assistants (guide §6.5); every tool's bank_id argument
+              # still overrides it (Phase 2 report §7).
+              requestHeaderModifier:
+                set:
+                  X-Bank-Id: ${SYNEDARA_MCP_DEFAULT_BANK}

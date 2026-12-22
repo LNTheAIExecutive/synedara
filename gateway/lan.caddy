@@ -1,0 +1,33 @@
+# LAN listener (container port 8080): Hindsight API (including /mcp/ for coding agents)
+# and the admin UI on one address, plain HTTP. The two path sets are disjoint
+# (docs/phase2-report.md §3): API paths go to 8888, everything else to the admin UI on
+# 9999. The admin UI's own /api/* must never reach the API.
+http://:8080 {
+	# Access log on stdout (docker logs): `synedara status` reads which client machines were seen,
+	# and with which plugin version, from the User-Agent. Caddy logs Authorization as REDACTED
+	# (unless `log_credentials` is set, which Synedara never does).
+	log {
+		output stdout
+		format json
+	}
+	# Client rollout (guide §3.5): the client script and the plugin version clients must run.
+	# Static files only; credentials are never served here (see `synedara client enroll`).
+	handle_path /synedara/* {
+		root * /srv/synedara-client
+		file_server
+	}
+	# Agent instructions (guide 6.7): /synedara/i/<key>.md, <key> derived from the tenant key by
+	# ops/synedara_cli/instructions.py; there is no listing, and the path is kept out of the access log.
+	handle_path /synedara/i/* {
+		log_skip
+		root * /srv/synedara-instructions
+		file_server
+	}
+	@api path /v1/* /mcp /mcp/* /health /health/* /version /metrics /docs /docs/* /redoc /openapi.json
+	handle @api {
+		reverse_proxy engine:8888
+	}
+	handle {
+		reverse_proxy engine:9999
+	}
+}

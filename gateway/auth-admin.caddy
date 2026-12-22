@@ -1,0 +1,6 @@
+# Keycloak admin console listener (container port 8082, access=online), published on
+# the LAN only. Keycloak builds its admin URLs from KC_HOSTNAME_ADMIN, which names this
+# listener as reached on the LAN.
+http://:8082 {
+	reverse_proxy auth:8080
+}

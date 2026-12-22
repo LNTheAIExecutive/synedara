@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Push gate: the full test suite. It runs only here, once per pushed batch.
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+# Live cases install and start containers: never inside the gate, whatever the pushing shell exports.
+for name in $(compgen -e | grep '^SYNEDARA_TEST_LIVE' || true); do
+  unset "$name"
+done
+export SYNEDARA_PRE_PUSH=1
+
+if [ -d ops/tests ]; then
+  echo "pre-push: running full suite (python3 -m unittest discover -s ops/tests -t .)"
+  python3 -m unittest discover -s ops/tests -t .
+else
+  echo "pre-push: no test suite yet (ops/tests absent) — nothing to run"
+fi

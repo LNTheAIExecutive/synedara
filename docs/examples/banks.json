@@ -1,0 +1,42 @@
+[
+  {
+    "id": "notes",
+    "mission": "Shared notes of the team"
+  },
+  {
+    "id": "projects",
+    "name": "Projects — decisions and status",
+    "purpose": "Decisions, owners and status of running projects",
+    "mission": "Answer questions about running projects: what was decided, by whom, and what is still open.",
+    "template": {
+      "version": "1",
+      "bank": {
+        "retain_mission": "Keep decisions, owners, deadlines and open questions; leave out small talk.",
+        "retain_extraction_mode": "concise"
+      },
+      "mental_models": [
+        {
+          "id": "project-status",
+          "name": "Project status",
+          "source_query": "What is the current status of each running project, and what is still open?",
+          "max_tokens": 1024
+        }
+      ],
+      "directives": [
+        {
+          "name": "Name the source",
+          "content": "When you state a decision, say when it was made and by whom, if the memory says so.",
+          "priority": 10
+        }
+      ]
+    },
+    "webhooks": [
+      {
+        "url": "https://hooks.example.com/memory",
+        "event_types": ["retain.completed"],
+        "secret_key": "SYNEDARA_WEBHOOK_SECRET_PROJECTS"
+      }
+    ],
+    "page_trigger": "nightly"
+  }
+]

@@ -1,0 +1,5 @@
+# Applied by init.sh on the same model name: the engine keeps calling the name it
+# knows, and Ollama runs it with one thread per CPU of the container's limit (guide §4).
+# Without it Ollama starts one thread per host core and ignores the CPU limit.
+FROM ${SYNEDARA_EMBEDDINGS_MODEL}
+PARAMETER num_thread ${SYNEDARA_EMBEDDINGS_CPUS}

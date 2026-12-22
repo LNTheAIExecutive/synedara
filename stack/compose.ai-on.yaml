@@ -1,0 +1,17 @@
+# ai=on (guide §1): fact extraction, consolidation, reflect and knowledge pages.
+# The provider comes from settings; model, credentials, failover members
+# (HINDSIGHT_API_LLM_<n>_*, HINDSIGHT_API_LLM_STRATEGY='{"mode":"failover"}'), the
+# consolidation model and any other HINDSIGHT_API_LLM_* setting are passed through
+# unchanged from engine-llm.env (mode 0600, written by the installer). No provider is
+# the default: the customer chooses.
+services:
+  engine:
+    env_file:
+      - path: ${SYNEDARA_RUNTIME_DIR:?}/engine-llm.env
+        required: true
+    environment:
+      HINDSIGHT_API_LLM_PROVIDER: ${SYNEDARA_LLM_PROVIDER:?ai=on needs SYNEDARA_LLM_PROVIDER}
+      # Floor for automatic knowledge-page refreshes: protects LLM quota.
+      HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS: "21600"
+      HINDSIGHT_API_REFLECT_MAX_ITERATIONS: ${SYNEDARA_REFLECT_MAX_ITERATIONS:?}
+      HINDSIGHT_API_REFLECT_WALL_TIMEOUT: ${SYNEDARA_REFLECT_WALL_TIMEOUT:?}
