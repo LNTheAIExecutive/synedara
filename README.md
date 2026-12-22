@@ -13,7 +13,7 @@ Synedara · Built on [Hindsight](https://github.com/vectorize-io/hindsight) (MIT
   with rollback.
 - **Client machines** connected, updated and repointed with one command each, using the official
   coding-agents plugin.
-- **Synedara Console** (being built): set up and maintain everything in the browser on your LAN. The
+- **Synedara Console**: set up and maintain everything in the browser on your LAN. The
   `synedara` CLI stays for automation; both run the same operations.
 
 | read | for |
